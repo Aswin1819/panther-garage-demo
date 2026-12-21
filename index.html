@@ -1942,7 +1942,8 @@ function donePanel() {
       <div class="grid2"><button class="btn btn-lg" data-act="printBill" data-id="${b.id}">${ic('printer', 18)} ${t('Print')} <kbd>P</kbd></button>
         <button class="btn btn-wa btn-lg" data-act="waBill" data-id="${b.id}" ${c.phone ? '' : 'disabled'}>${ic('msg', 18)} WhatsApp <kbd style="background:transparent;color:inherit">W</kbd></button>
         <button class="btn btn-lg" data-act="showReceipt" data-id="${b.id}" data-fresh="1">${ic('eye', 18)} ${t('Receipt')}</button>
-        <button class="btn btn-lg" data-act="custBill" data-id="${b.id}">${ic('link', 18)} ${t('Bill link')}</button></div>
+        <button class="btn btn-lg" data-act="custBill" data-id="${b.id}">${ic('link', 18)} ${t('Bill link')}</button>
+        ${retBtnShow(b) ? `<button class="btn btn-lg" data-act="billReturn" data-id="${b.id}" style="grid-column:1/-1">${ic('undo', 18)} ${t('Return items')}${can('bills.return') ? '' : ' ' + ic('lock', 14)}</button>` : ''}</div>
       ${c.phone ? '' : `<p class="tiny muted mt-s">${t('No phone')}: WhatsApp ${t('is off')}</p>`}</div>
     <div class="ft"><button class="btn btn-pri charge" id="nextBtn" data-act="nextVehicle">${ic('arrow', 22)} ${t('Next vehicle')} <kbd style="background:transparent;color:inherit;border-color:currentColor;opacity:.8">Enter</kbd></button></div>`;
 }
@@ -3637,6 +3638,7 @@ const modeAcc = id => id === 'credit' ? '1100' : id === 'advance' ? '2100' : (mo
 /* R1 decision 10: UPI is an India-only mode */
 const activeModes = () => state.modes.filter(m => m.on && !m.archived && (m.id !== 'upi' || state.settings.region.country === 'IN'));
 const modeLbl = id => t(MODE_LABEL[id] || (modeBy(id) || {}).name || id);
+const modeLblEn = id => MODE_LABEL[id] || (modeBy(id) || {}).name || id;
 function syncModes() { state.modes.forEach(m => { MODE_LABEL[m.id] = m.name; MODE_ICON[m.id] = m.icon; }); ['upi', 'card'].forEach(id => { const m = modeBy(id); if (m) state.settings.modes[id] = m.on && !m.archived; }); }
 
 /* ---------- Posting engine (money doc section 7) ---------- */
@@ -3663,6 +3665,7 @@ function post(src, srcId, ts, lines, narr, o) {
   if (!L.length) return null;
   if (isLocked(ts) && !o.force) throw new Error(lockMsg());
   moneyGate(L, o);
+  if (!o.manual) narr = narrCanon(src, narr);
   const j = { id: nid('jv'), no: `JV/${fyLabel()}/${String(state.jvNo++).padStart(5, '0')}`, at: ts, src, srcId, narr, lines: L, by: o.by || (me() ? me().name : 'system'), revOf: o.revOf || null, revBy: null, manual: !!o.manual, meta: o.meta || null, ref: o.ref || '', created: now(), forced: !!o.force };
   state.journals.push(j); state.jv++;
   return j;
@@ -3922,7 +3925,7 @@ function postRefund(r) {
 function postReturn(rt) {
   const b = billBy(rt.billId), cost = sum(rt.lines.filter(l => l.restock), l => l.cost);
   const tx = { tax: rt.tax || 0, lines: [] }; if (tx.tax) { const half = Math.floor(tx.tax / 2); tx.lines = (b.taxLines || []).some(x => x.k === 1) ? [{ acc: '2200', dr: half }, { acc: '2201', dr: tx.tax - half }] : [{ acc: '2200', dr: tx.tax }]; }
-  return post('return', rt.id, rt.at, [{ acc: '4910', dr: rt.full - tx.tax }, ...tx.lines, { acc: '6920', cr: rt.full - rt.amt }, destLine(rt.dest, rt.amt, b.custId), cost ? { acc: '1200', dr: cost } : null, cost ? { acc: '5000', cr: cost } : null], `${t('Return')} ${rt.no} · ${b.no}`, { by: rt.by });
+  return post('return', rt.id, rt.at, [{ acc: '4910', dr: rt.full - tx.tax }, ...tx.lines, { acc: '6920', cr: rt.full - rt.amt }, ...retSplit(rt).map(x => destLine(x.dest, x.amt, b.custId)), cost ? { acc: '1200', dr: cost } : null, cost ? { acc: '5000', cr: cost } : null], `${t('Return')} ${rt.no} · ${b.no}`, { by: rt.by });
 }
 const postCustAdv = a => post('cadv', a.id, a.at, [{ acc: modeAcc(a.mode), dr: a.amt, mode: a.mode }, { acc: '2100', cr: a.amt, party: a.custId }], `${t('Customer advance')} ${a.no} – ${partyName(a.custId)}`, { by: a.by });
 const postCustAdvRefund = (a, r) => post('cadvref', r.id, r.at, [{ acc: '2100', dr: r.amt, party: a.custId }, { acc: modeAcc(r.mode), cr: r.amt, mode: r.mode }], `${t('Advance refund')} ${a.no}`);
@@ -4122,16 +4125,21 @@ function recordReturn(o) {
     return { i: l.i, prodId: it.prodId, qty: l.qty, restock: !!l.restock, cost: l.restock ? Math.round((it.costTotal || 0) * l.qty / it.qty) : 0, refund: incl || !r ? net : net + tax, tax }; });
   const full = sum(lines, l => l.refund), step = curInfo().round, rounded = step ? Math.round(full / step) * step : full;
   const amt = o.amt != null ? Math.min(o.amt, rounded) : rounded;
-  const rt = { id: nid('rt'), no: docNo('RET', nextNo('ret')), billId: b.id, lines, full, tax: sum(lines, l => l.tax), amt, dest: o.dest, reason: o.reason || '', at: ts, by: o.by || me().name, approvedBy: o.approvedBy || null };
+  /* R3 item 2: the refund can be split across the modes the bill was paid by */
+  const split = (o.split || []).filter(x => x.amt > 0).length ? o.split.filter(x => x.amt > 0) : [{ dest: o.dest, amt }];
+  if (sum(split, x => x.amt) !== amt) throw new Error(t('Split adds up to {a}. It must be {b}.', { a: money(sum(split, x => x.amt)), b: money(amt) }));
+  const owesPart = sum(split.filter(x => x.dest === 'owes'), x => x.amt), creditPart = sum(split.filter(x => x.dest === 'credit'), x => x.amt);
+  o.dest = split.slice().sort((x, y) => y.amt - x.amt)[0].dest;
+  const rt = { id: nid('rt'), no: docNo('RET', nextNo('ret')), billId: b.id, lines, full, tax: sum(lines, l => l.tax), amt, dest: o.dest, split: split.length > 1 ? split : null, reason: o.reason || '', at: ts, by: o.by || me().name, approvedBy: o.approvedBy || null };
   if (amt < rounded) rt.full = amt + 0, rt.tax = Math.round(rt.tax * amt / rounded);
   /* R1 H1 / decision 8: money given back can never pass what was paid on the bill */
   if (b.voided) throw new Error(t('This bill is void'));
-  if (o.dest === 'owes' && amt > billUnpaid(b)) throw new Error(t('Only {a} is still owed on this bill', { a: money(billUnpaid(b)) }));
-  if (o.dest !== 'owes' && amt > billRoom(b)) throw new Error(t('Only {a} can still be given back on this bill', { a: money(billRoom(b)) }));
+  if (owesPart > billUnpaid(b)) throw new Error(t('Only {a} is still owed on this bill', { a: money(billUnpaid(b)) }));
+  if (amt - owesPart > billRoom(b)) throw new Error(t('Only {a} can still be given back on this bill', { a: money(billRoom(b)) }));
   postReturn(rt);
   lines.filter(l => l.restock).forEach(l => { addMove(l.prodId, l.qty, 'Return', ts, { type: 'return', id: rt.id }, l.cost, b.no, rt.by); stockSettle(l.prodId, ts, { type: 'return', id: rt.id }); });
-  if (o.dest === 'owes') state.dueCols.push({ id: nid('d'), no: rt.no, custId: b.custId, amt, mode: 'adjust', at: ts, by: rt.by, billId: b.id, alloc: [{ key: b.id, amt }], excess: 0, reason: 'Return', retId: rt.id, noUndo: true });
-  if (o.dest === 'credit') recordCustAdv({ custId: b.custId, amt, mode: 'credit', at: ts, by: rt.by, note: t('Store credit from return') + ' ' + rt.no, src: 'return', noPost: true });
+  if (owesPart) state.dueCols.push({ id: nid('d'), no: rt.no, custId: b.custId, amt: owesPart, mode: 'adjust', at: ts, by: rt.by, billId: b.id, alloc: [{ key: b.id, amt: owesPart }], excess: 0, reason: 'Return', retId: rt.id, noUndo: true });
+  if (creditPart) recordCustAdv({ custId: b.custId, amt: creditPart, mode: 'credit', at: ts, by: rt.by, note: t('Store credit from return') + ' ' + rt.no, src: 'return', noPost: true });
   state.returns.push(rt); return rt;
 }
 /** Receive payment (3.2): one payment, allocated oldest first unless edited; the excess → customer advance. */
@@ -4436,14 +4444,14 @@ function salesPays() {
 function salesAdv() {
   const list = [...state.custAdvances].sort((a, b) => b.at - a.at);
   return TBL(['Advance no.', 'Date', 'Customer', ['Note', 'hide-sm'], ['Amount', 'num'], ['Used', 'num hide-sm'], ['Balance', 'num'], 'Status', ['', 'num']],
-    list.map(a => { const st = advStatus(a), b = advBal(a); return `<tr><td><b class="num">${esc(a.no)}</b><div class="tiny muted">${t(a.src === 'receipt' ? 'From extra payment' : a.src === 'return' ? 'Store credit' : 'Advance')}</div></td><td class="small">${fmtDay(a.at)}</td><td>${esc(partyName(a.custId))}</td><td class="hide-sm small">${esc(a.note)}</td>
+    list.map(a => { const st = advStatus(a), b = advBal(a); return `<tr><td><b class="num">${esc(a.no)}</b><div class="tiny muted">${t(a.src === 'receipt' ? 'From extra payment' : a.src === 'return' ? 'Store credit' : a.src === 'refund' ? 'Refund to advance' : 'Advance')}</div></td><td class="small">${fmtDay(a.at)}</td><td>${esc(partyName(a.custId))}</td><td class="hide-sm small">${esc(a.note)}</td>
       <td class="num">${money(a.amt)}</td><td class="num hide-sm">${money(advUsed(a))}</td><td class="num"><b>${money(b)}</b></td><td><span class="pill ${st[0]}">${t(st[1])}</span></td>
       <td class="num"><div class="rowact"><button class="btn btn-icon" data-act="advPrint" data-id="${a.id}" aria-label="${t('Print advance receipt')}" title="${t('Print advance receipt')}">${ic('printer', 16)}</button>${(a.refunds || []).map(rf => `<button class="btn btn-icon" data-act="docPrint" data-k="advref" data-id="${a.id}:${rf.id}" aria-label="${t('Advance refund slip')} ${money(rf.amt)}" title="${t('Advance refund slip')} ${money(rf.amt)}">${ic('undo', 16)}</button>`).join('')}${b > 0 && (can('advances.refund') || can('advances.manage')) ? `<button class="btn" data-act="cadvRefund" data-id="${a.id}">${ic('undo', 16)} ${t('Refund')}${can('advances.refund') ? '' : ' ' + ic('lock', 12)}</button>` : ''}</div></td></tr>`; }).join(''), 'No advances');
 }
 function salesReturns() {
   return `${can('bills.view') ? `<div class="toolbar"><span class="grow"></span><button class="btn btn-pri" data-act="retFind">${ic('undo', 16)} ${t('New return')}</button></div>` : ''}` + TBL(['Return no.', 'Date', 'Bill', ['Items', 'hide-sm'], 'Refund to', ['Amount', 'num'], ['By', 'hide-sm'], ['', 'num']],
     [...state.returns].sort((a, b) => b.at - a.at).map(r => { const b = billBy(r.billId); return `<tr class="click" data-act="billOpen" data-id="${b.id}"><td><b class="num">${esc(r.no)}</b></td><td class="small">${fmtDay(r.at)}</td><td>${esc(b.no)}<div class="tiny muted">${esc(partyName(b.custId) || t('Walk-in'))}</div></td>
-      <td class="hide-sm small">${r.lines.map(l => `${esc(prod(l.prodId).name)} × ${l.qty}${l.restock ? '' : ' (' + t('damaged') + ')'}`).join(', ')}</td><td>${t(RET_DEST[r.dest] || modeLbl(r.dest))}</td><td class="num"><b>${money(r.amt)}</b></td><td class="hide-sm small">${esc(r.by)}${r.approvedBy && r.approvedBy !== r.by ? ' · ' + t('approved by') + ' ' + esc(r.approvedBy) : ''}</td><td class="num"><button class="btn btn-icon" data-act="docPrint" data-k="ret" data-id="${r.id}" aria-label="${t('Print return slip')}" title="${t('Print return slip')}">${ic('printer', 16)}</button></td></tr>`; }).join(''), 'No returns');
+      <td class="hide-sm small">${r.lines.map(l => `${esc(prod(l.prodId).name)} × ${l.qty}${l.restock ? '' : ' (' + t('damaged') + ')'}`).join(', ')}</td><td>${esc(retDestText(r))}</td><td class="num"><b>${money(r.amt)}</b></td><td class="hide-sm small">${esc(r.by)}${r.approvedBy && r.approvedBy !== r.by ? ' · ' + t('approved by') + ' ' + esc(r.approvedBy) : ''}</td><td class="num"><button class="btn btn-icon" data-act="docPrint" data-k="ret" data-id="${r.id}" aria-label="${t('Print return slip')}" title="${t('Print return slip')}">${ic('printer', 16)}</button></td></tr>`; }).join(''), 'No returns');
 }
 const RET_DEST = { owes: 'Reduce what they owe', credit: 'Store credit' };
 
@@ -4567,7 +4575,7 @@ function mDaybook() {
       const blind = a.code === '1001' && k === TODAY && !expVisible(), hid = `<span class="muted" title="${t('Shows after the day-end count is saved')}">—</span>`;
       return `<tr><td><b>${esc(t(a.name))}</b>${blind ? `<div class="tiny muted">${t('Shows after the day-end count is saved')}</div>` : ''}</td><td class="num">${money2(rawBal(a.code, { to: from - 1 }))}</td><td class="num">${blind ? hid : money2(ins)}</td><td class="num">${blind ? hid : money2(outs)}</td><td class="num"><b>${blind ? hid : money2(rawBal(a.code, { to }))}</b></td></tr>`; }).join(''))}
     <h2 class="sec-t" style="margin-top:18px">${t('Every money movement')}</h2>
-    ${TBL(['Time', 'Type', ['Ref', 'hide-sm'], 'Account', ['In', 'num'], ['Out', 'num']], mv.map(({ j, l }) => `<tr><td class="small num">${fmtTime(j.at)}</td><td>${t(SRC_LABEL[j.src] || j.src)}${j.revOf ? ` <span class="pill p-grey nodot">${t('Reversal')}</span>` : ''}<div class="tiny muted">${esc(['salary', 'salarypay'].includes(j.src) && !can('payroll.view') ? t('Salary paid') : j.narr)}</div></td><td class="hide-sm small">${esc(j.no)}</td><td class="small">${esc(accName(l.acc))}</td><td class="num">${l.dr ? money2(l.dr) : ''}</td><td class="num">${l.cr ? money2(l.cr) : ''}</td></tr>`).join(''), 'No movements')}
+    ${TBL(['Time', 'Type', ['Ref', 'hide-sm'], 'Account', ['In', 'num'], ['Out', 'num']], mv.map(({ j, l }) => `<tr><td class="small num">${fmtTime(j.at)}</td><td>${t(SRC_LABEL[j.src] || j.src)}${j.revOf ? ` <span class="pill p-grey nodot">${t('Reversal')}</span>` : ''}<div class="tiny muted">${esc(['salary', 'salarypay'].includes(j.src) && !can('payroll.view') ? t('Salary paid') : narrOf(j))}</div></td><td class="hide-sm small">${esc(j.no)}</td><td class="small">${esc(accName(l.acc))}</td><td class="num">${l.dr ? money2(l.dr) : ''}</td><td class="num">${l.cr ? money2(l.cr) : ''}</td></tr>`).join(''), 'No movements')}
     <div class="card mt"><div class="card-hd"><h3>${t('Z report')}</h3></div><div class="grid2"><div>
       ${state.modes.map(m => `<div class="kv small"><span>${t('Received')} · ${esc(t(m.name))}</span><span class="num">${money2(mt[m.id] || 0)}</span></div>`).join('')}
       <div class="kv small"><span>${t('Sales (bills)')}</span><span class="num">${money2(grp('bill') + grp('hist'))}</span></div><div class="kv small"><span>${t('Payments received')}</span><span class="num">${money2(grp('receipt'))}</span></div><div class="kv small"><span>${t('Advances received / refunded')}</span><span class="num">${money2(grp('cadv') + grp('cadvref'))}</span></div></div>
@@ -4617,12 +4625,12 @@ function mLedger() {
   return `<div class="ph"><div><button class="link" data-act="moneyGo" data-p="coa">${ic('left', 14)} ${t('Chart of accounts')}</button><h1>${a.code} · ${esc(t(a.name))}</h1><p>${t(ACC_TYPES[a.type][0])} · ${t('Balance')} <b>${sgn(bal(code))}</b></p></div><span class="grow"></span><button class="btn" data-act="printPage">${ic('printer', 16)} ${t('Print')}</button></div>
     <div class="toolbar">${segOf('ledgerRange', RANGES.concat([['all', 'All dates']]), state.ui.ledgerRange, 'Date')}${parties.length ? `<select class="inp" style="width:auto" data-in="ledgerParty" aria-label="${t('Party')}"><option value="">${t('All parties')}</option>${parties.map(p => `<option value="${p}" ${party === p ? 'selected' : ''}>${esc(partyName(p))}</option>`).join('')}</select>` : ''}</div>
     ${TBL(['Date', 'Journal', ['Narration', 'hide-sm'], ['Party', 'hide-sm'], ['Dr', 'num'], ['Cr', 'num'], ['Balance', 'num']],
-      `<tr><td colspan="6" class="small b">${t('Opening')}</td><td class="num"><b>${sgn(open)}</b></td></tr>` + rows.map(({ j, l }) => { run += natSign(code) * (l.dr - l.cr); return `<tr><td class="small">${fmtDay(j.at)}</td><td class="small"><b class="num">${esc(j.no)}</b><div class="tiny muted">${t(SRC_LABEL[j.src] || j.src)}</div></td><td class="hide-sm small">${esc(j.narr)}</td><td class="hide-sm small">${esc(partyName(l.party))}</td><td class="num">${l.dr ? money2(l.dr) : ''}</td><td class="num">${l.cr ? money2(l.cr) : ''}</td><td class="num">${sgn(run)}</td></tr>`; }).join('') + `<tr><td colspan="6" class="small b">${t('Closing')}</td><td class="num"><b>${sgn(run)}</b></td></tr>`)}`;
+      `<tr><td colspan="6" class="small b">${t('Opening')}</td><td class="num"><b>${sgn(open)}</b></td></tr>` + rows.map(({ j, l }) => { run += natSign(code) * (l.dr - l.cr); return `<tr><td class="small">${fmtDay(j.at)}</td><td class="small"><b class="num">${esc(j.no)}</b><div class="tiny muted">${t(SRC_LABEL[j.src] || j.src)}</div></td><td class="hide-sm small">${esc(narrOf(j))}</td><td class="hide-sm small">${esc(partyName(l.party))}</td><td class="num">${l.dr ? money2(l.dr) : ''}</td><td class="num">${l.cr ? money2(l.cr) : ''}</td><td class="num">${sgn(run)}</td></tr>`; }).join('') + `<tr><td colspan="6" class="small b">${t('Closing')}</td><td class="num"><b>${sgn(run)}</b></td></tr>`)}`;
 }
 function mJournals() {
   const all = state.ui.jAll, list = state.journals.filter(j => all || j.manual).sort((a, b) => b.at - a.at).slice(0, all ? 150 : 500);
   return `<div class="ph"><div><h1>${t(all ? 'All journals' : 'Manual journals')}</h1><p>${t('Debit = credit on every journal.')} ${booksBalanced() ? `<span class="pill p-ready">${ic('check', 12)} ${t('Books balanced')}</span>` : ''}</p></div><span class="grow"></span><label class="tick" style="min-height:0"><input type="checkbox" data-act="jAll" ${all ? 'checked' : ''}><span>${t('Show automatic journals too')}</span></label><button class="btn btn-pri" data-act="mjNew">${ic('plus', 16)} ${t('New journal')}</button></div>
-    ${TBL(['Date', 'Journal', ['Narration', 'hide-sm'], 'Lines', ['Amount', 'num'], ['', 'num']], list.map(j => `<tr><td class="small">${fmtDay(j.at)}</td><td><b class="num">${esc(j.no)}</b><div class="tiny muted">${t(SRC_LABEL[j.src] || j.src)}${j.revOf ? ' · ' + t('Reversal') : ''}${j.revBy ? ' · ' + t('Reversed') : ''}</div></td><td class="hide-sm small">${esc(j.narr)}</td>
+    ${TBL(['Date', 'Journal', ['Narration', 'hide-sm'], 'Lines', ['Amount', 'num'], ['', 'num']], list.map(j => `<tr><td class="small">${fmtDay(j.at)}</td><td><b class="num">${esc(j.no)}</b><div class="tiny muted">${t(SRC_LABEL[j.src] || j.src)}${j.revOf ? ' · ' + t('Reversal') : ''}${j.revBy ? ' · ' + t('Reversed') : ''}</div></td><td class="hide-sm small">${esc(narrOf(j))}</td>
       <td class="small">${j.lines.map(l => `${l.dr ? 'Dr' : 'Cr'} ${esc(accName(l.acc))}${l.party ? ' [' + esc(partyName(l.party)) + ']' : ''} ${money2(l.dr || l.cr)}`).join('<br>')}</td><td class="num">${money2(sum(j.lines, l => l.dr))}</td><td class="num">${j.manual && !j.revBy && !j.revOf && !isLocked(j.at) ? `<button class="btn btn-icon btn-ghost" data-act="mjDel" data-id="${j.id}" aria-label="${t('Delete')}" title="${t('Delete')} (${t('posts a reversal')})">${ic('x', 16)}</button>` : ''}</td></tr>`).join(''), 'No manual journals yet')}`;
 }
 function mAudit() {
@@ -5119,7 +5127,7 @@ function docPaperHTML(k, id) {
   const r = state.returns.find(x => x.id === id); if (!r) return ''; const b = billBy(r.billId);
   return `<div class="paper" lang="en">${head('RETURN SLIP')}<div class="r"><span>No: ${esc(r.no)}</span><span>Bill: ${esc(b.no)}</span></div><div class="r"><span>${fmtDMY(r.at)} ${hm(r.at)}</span><span>${esc(firstName({ name: r.by }))}</span></div><hr>
     ${r.lines.map(l => `<div class="r"><span>${esc(prod(l.prodId).name)} x${l.qty}</span><span>${P} ${plain2(l.refund)}</span></div>`).join('')}<hr>
-    <div class="r big"><span>REFUND</span><span>${P} ${plain2(r.amt)}</span></div><div>To: ${esc(RET_DEST[r.dest] || MODE_LABEL[r.dest] || r.dest)}</div><div class="c">${esc(s.receipt.footer)}</div></div>`;
+    <div class="r big"><span>REFUND</span><span>${P} ${plain2(r.amt)}</span></div><div>To: ${esc(retSplit(r).map(x => (RET_DEST[x.dest] || MODE_LABEL[x.dest] || x.dest) + (r.split ? ' ' + P + ' ' + plain2(x.amt) : '')).join(' + '))}</div><div class="c">${esc(s.receipt.footer)}</div></div>`;
 }
 const layerAdvReceipt = L => { const a = cadvBy(L.advId); return dlg(`${t('Advance receipt')} · ${esc(a.no)}`, `<div style="display:flex;justify-content:center">${advPaperHTML(a)}</div>`, `<button class="btn" data-act="advPrintNow" data-id="${a.id}">${ic('printer', 16)} ${t('Print')}</button><button class="btn btn-pri" data-act="closeTop">${t('Done')}</button>`, 'mid', 'receipt'); };
 
@@ -5956,7 +5964,7 @@ const billRefundedMoney = b => sum(state.refunds.filter(r => r.billId === b.id &
 /** R1 H1 / decision 8: money paid on a bill (payments other than credit, plus payments received against it) and
     the room left to give back. Refunds + returns + void together can never pass what was paid. */
 const billPaidIn = b => sum(b.payments.filter(p => p.mode !== 'credit'), p => p.amt) + sum(state.dueCols.filter(d => d.mode !== 'adjust' && d.mode !== 'writeoff').flatMap(d => d.alloc || []).filter(a => a.key === b.id), a => a.amt);
-const billMoneyOut = b => billRefundedMoney(b) + sum(retOf(b).filter(r => r.dest !== 'owes'), r => r.amt);
+const billMoneyOut = b => billRefundedMoney(b) + sum(retOf(b), r => sum(retSplit(r).filter(x => x.dest !== 'owes'), x => x.amt));
 const billRoom = b => b.voided ? 0 : Math.max(0, billPaidIn(b) - billMoneyOut(b));
 
 /* ---------- Dues: explicit allocations (money doc 3.2) ---------- */
@@ -6261,7 +6269,8 @@ function donePanel() {
       <div class="grid2"><button class="btn btn-lg" data-act="printBill" data-id="${b.id}">${ic('printer', 18)} ${t('Print')} <kbd>P</kbd></button>
         <button class="btn btn-wa btn-lg" data-act="waBill" data-id="${b.id}" ${c.phone ? '' : 'disabled'}>${ic('msg', 18)} WhatsApp <kbd style="background:transparent;color:inherit">W</kbd></button>
         <button class="btn btn-lg" data-act="showReceipt" data-id="${b.id}" data-fresh="1">${ic('eye', 18)} ${t('Receipt')}</button>
-        <button class="btn btn-lg" data-act="custBill" data-id="${b.id}">${ic('link', 18)} ${t('Bill link')}</button></div>
+        <button class="btn btn-lg" data-act="custBill" data-id="${b.id}">${ic('link', 18)} ${t('Bill link')}</button>
+        ${retBtnShow(b) ? `<button class="btn btn-lg" data-act="billReturn" data-id="${b.id}" style="grid-column:1/-1">${ic('undo', 18)} ${t('Return items')}${can('bills.return') ? '' : ' ' + ic('lock', 14)}</button>` : ''}</div>
       ${c.phone ? '' : `<p class="tiny muted mt-s">${t('No phone')}: WhatsApp ${t('is off')}</p>`}</div>
     <div class="ft"><button class="btn btn-pri charge" id="nextBtn" data-act="nextVehicle">${ic('arrow', 22)} ${t('Next vehicle')} <kbd style="background:transparent;color:inherit;border-color:currentColor;opacity:.8">Enter</kbd></button></div>`;
 }
@@ -6441,6 +6450,7 @@ function voidBlock(b) {
   if (isTodayClosed()) return t('Day already closed. Use Give money back instead.');
   if (b.credit > 0 && billUnpaid(b) < b.credit) return `${money(b.credit - billUnpaid(b))} ${t('was received against this bill. Undo that payment first (Sales → Payments received).')}`;
   if (retOf(b).length) return t('Items were returned from this bill. It cannot be voided.');
+  if (state.refunds.some(r => r.billId === b.id && !r.voided && r.advId && cadvBy(r.advId) && (advUsed(cadvBy(r.advId)) || advRefunded(cadvBy(r.advId))))) return t('Money given back to the advance was already used. It cannot be voided.');
   return '';
 }
 
@@ -6448,9 +6458,9 @@ function voidBlock(b) {
 function entryRow(x, kind) {
   const mine = x.by === me().name, open = !isTodayClosed() || x.at > (lastClosed() || {}).closedAt;
   const canDel = expCanDel(x);
-  return `<tr><td class="small muted num">${fmtTime(x.at)}</td><td>${kind === 'exp' ? esc(accName(x.acc)) : esc(x.note || '—')}${x.afterClose ? ` <span class="pill p-grey nodot">${t('After close')}</span>` : ''}${kind === 'exp' && x.note ? `<div class="tiny muted">${esc(x.note)}</div>` : ''}<div class="tiny muted">${esc(x.by)}</div></td>
-    ${kind === 'exp' ? `<td><span class="pill p-grey nodot">${esc(ptLabel(x.pt))}</span>${x.photo ? ' ' + ic('eye', 14) : ''}</td>` : ''}<td class="num">${money(x.amt)}</td>
-    <td class="num">${canDel ? `<button class="btn btn-icon btn-ghost" data-act="entryDel" data-k="${kind}" data-id="${x.id}" aria-label="${t('Delete')}" title="${t('Delete')}">${ic('x', 16)}</button>` : ''}</td></tr>`;
+  return `<tr><td class="small muted num">${fmtTime(x.at)}</td><td>${kind === 'exp' ? esc(accName(x.acc)) : esc(x.note || '—')}${x.afterClose ? ` <span class="pill p-grey nodot">${t('After close')}</span>` : ''}${kind === 'exp' && x.note ? `<div class="tiny muted">${esc(x.note)}</div>` : ''}<div class="tiny muted">${esc(x.by)}${kind === 'exp' ? ` · <span class="pill p-grey nodot" style="font-size:11px;padding:1px 6px;vertical-align:baseline">${esc(ptLabel(x.pt))}</span>${x.photo ? ' ' + ic('eye', 12) : ''}` : ''}</div></td>
+    <td class="num" style="white-space:nowrap">${money(x.amt)}</td>
+    <td class="num" style="width:40px;padding-left:0">${canDel ? `<button class="btn btn-icon btn-ghost" data-act="entryDel" data-k="${kind}" data-id="${x.id}" aria-label="${t('Delete')}" title="${t('Delete')}">${ic('x', 16)}</button>` : ''}</td></tr>`;
 }
 function cashEntries() {
   const ex = state.expenses.filter(x => isToday(x.at) && !x.deleted).sort((a, b) => b.at - a.at);
@@ -6469,7 +6479,7 @@ function cashEntries() {
         <div class="tbl-wrap"><table class="tbl compact"><tbody>${tk.map(x => entryRow(x, 'taken')).join('')}${tr.map(x => `<tr><td class="small muted num">${fmtTime(x.at)}</td><td>${t(TRANSFER_KIND[x.kind])}<div class="tiny muted">${esc(accName(x.from))} → ${esc(accName(x.to))} · ${esc(x.by)}</div></td><td class="num">${money(x.amt)}</td><td></td></tr>`).join('') || (tk.length ? '' : `<tr><td class="empty">—</td></tr>`)}</tbody></table></div></div>
       <div class="card"><div class="card-hd"><h3>${t('Advances and refunds today')}</h3><span class="grow"></span>${can('staff.attendance') ? `<button class="link" data-act="nav" data-v="staff">${t('Staff')} ${ic('arrow', 14)}</button>` : ''}</div>
         <div class="tbl-wrap"><table class="tbl compact"><tbody>${adv.map(a => `<tr><td class="small muted num">${fmtTime(a.at)}</td><td>${t('Advance')} · ${esc(staff(a.staffId).name)}<div class="tiny muted">${esc(ptLabel(a.pt || '1001'))} · ${esc(a.by)}${a.approvedBy && a.approvedBy !== a.by ? ' · ' + t('approved by') + ' ' + esc(a.approvedBy) : ''}</div></td><td class="num">${money(a.amt)}</td></tr>`).join('')}
-          ${rf.map(r => `<tr><td class="small muted num">${fmtTime(r.at)}</td><td>${t('Money back')} · ${esc(billBy(r.billId).no)}<div class="tiny muted">${esc(modeLbl(r.mode))} · ${esc(t(r.reason))}</div></td><td class="num">${money(r.amt)}</td></tr>`).join('') || (adv.length ? '' : `<tr><td class="empty">—</td></tr>`)}</tbody></table></div></div>
+          ${rf.map(r => `<tr><td class="small muted num">${fmtTime(r.at)}</td><td>${t('Money back')} · ${esc(billBy(r.billId).no)}<div class="tiny muted">${esc(destLbl(r.mode))} · ${esc(t(r.reason))}</div></td><td class="num">${money(r.amt)}</td></tr>`).join('') || (adv.length ? '' : `<tr><td class="empty">—</td></tr>`)}</tbody></table></div></div>
     </div></div>`;
 }
 
@@ -6532,7 +6542,7 @@ function washerAttSummary(sid, ym) {
 /* ---------- Receipts and the customer bill page (shop sales have no vehicle) ---------- */
 function paperHTML(b, dup) {
   const s = state.settings, v = b.vehicleId ? veh(b.vehicleId) : null, c = cust(b.custId), N = LN(), u = billUnpaid(b), P = curInfo().print;
-  const paid = b.payments.filter(p => p.mode !== 'credit').map(p => `${modeLbl(p.mode)} ${plain2(p.amt)}`).join(' + ');
+  const paid = b.payments.filter(p => p.mode !== 'credit').map(p => `${modeLblEn(p.mode)} ${plain2(p.amt)}`).join(' + ');
   const loy = v ? loyaltyLineBill(b) : '';
   const filled = b.usedFree ? 0 : Math.min(b.loyaltyAfter, N);
   const ti = TAX_TYPES[b.taxLines && b.taxLines.length ? taxType() : 'None'];
@@ -6594,6 +6604,7 @@ function layerReceipt(L) {
       <button class="btn btn-wa btn-lg" data-act="waBill" data-id="${b.id}" ${c.phone ? '' : 'disabled'}>${ic('msg', 20)} ${t('Send on WhatsApp')} <kbd style="background:transparent;color:inherit">W</kbd></button>
       <button class="btn btn-lg" data-act="custBill" data-id="${b.id}">${ic('link', 20)} ${t('Open bill link')}</button>
       ${taxOn() && (b.taxLines || []).length && can('reports.gst') ? `<button class="btn btn-lg" data-act="invoiceA4" data-id="${b.id}">${ic('file', 20)} ${t('A4 tax invoice')}</button>` : ''}
+      ${retBtnShow(b) ? `<button class="btn btn-lg" data-act="billReturn" data-id="${b.id}">${ic('undo', 20)} ${t('Return items')}${can('bills.return') ? '' : ' ' + ic('lock', 14)}</button>` : ''}
       <div class="tiny muted" style="word-break:break-all">${esc(BILL_HOST + b.token)}</div>
       <button class="btn btn-pri btn-lg" data-act="closeTop" autofocus>${t('Done')}</button></div></div>`;
   return dlg(`${t(b.title || 'Bill')} · ${esc(bPlate(b))}`, body, '', 'mid', 'receipt');
@@ -6615,7 +6626,7 @@ function layerCust(L) {
   return sheet(esc(custLabel(c)), body, foot, 'wide', vs.length + ' ' + t('Vehicles').toLowerCase());
 }
 function layerBillDetail(L) {
-  const b = billBy(L.billId), c = cust(b.custId), u = billUnpaid(b), vb = voidBlock(b), canRet = bItems(b).length && !b.voided && (can('bills.return') || can('bills.create'));
+  const b = billBy(L.billId), c = cust(b.custId), u = billUnpaid(b), vb = voidBlock(b), canRet = retBtnShow(b);
   const body = `<div class="stack"><div class="row wrap">${billTags(b)}</div>
     ${b.voided ? `<div class="note note-err">${ic('ban', 16)} ${t('Cancelled')} ${fmtTime(b.voided.at)} · ${esc(b.voided.by)} · ${esc(b.voided.reason)}${b.voided.note ? ' · ' + esc(b.voided.note) : ''}</div>` : ''}
     <div class="kv"><span>${t('Customer')}</span><span>${esc(custLabel(c))}</span></div><div class="kv"><span>${t('Cashier')}</span><span>${esc(b.cashier)}</span></div>
@@ -6623,8 +6634,8 @@ function layerBillDetail(L) {
     ${b.discReason ? `<div class="kv"><span>${t('Discount')}</span><span>${money(b.disc)} · ${t(b.discReason)}${b.approvedBy ? ' · ' + t('approved by') + ' ' + esc(b.approvedBy) : ''}</span></div>` : ''}
     ${(b.advAlloc || []).map(a => `<div class="kv small"><span>${t('Advance used')} · ${esc(cadvBy(a.advId).no)}</span><span class="num">${money(a.amt)}</span></div>`).join('')}
     ${u > 0 ? `<div class="kv"><span>${t('Unpaid')}</span><span class="pill p-due">${money(u)}</span></div>` : ''}
-    ${state.refunds.filter(r => r.billId === b.id).map(r => `<div class="kv small"><span>${t(r.kind === 'adjust' ? 'Reduced what they owe' : 'Money back')} ${fmtTime(r.at)}${r.kind === 'adjust' ? '' : ' · ' + esc(modeLbl(r.mode))}</span><span class="num">${money(r.amt)}</span></div>`).join('')}
-    ${retOf(b).map(r => `<div class="kv small"><span>${t('Return')} ${esc(r.no)} · ${fmtDay(r.at)} · ${r.lines.map(l => esc(prod(l.prodId).name) + ' × ' + l.qty + (l.restock ? '' : ' (' + t('damaged') + ')')).join(', ')} · ${t(RET_DEST[r.dest] || modeLbl(r.dest))}</span><span class="num">−${money(r.amt)}</span></div>`).join('')}
+    ${state.refunds.filter(r => r.billId === b.id).map(r => `<div class="kv small"><span>${t(r.kind === 'adjust' ? 'Reduced what they owe' : 'Money back')} ${fmtTime(r.at)}${r.kind === 'adjust' ? '' : ' · ' + esc(destLbl(r.mode))}</span><span class="num">${money(r.amt)}</span></div>`).join('')}
+    ${retOf(b).map(r => `<div class="kv small"><span>${t('Return')} ${esc(r.no)} · ${fmtDay(r.at)} · ${r.lines.map(l => esc(prod(l.prodId).name) + ' × ' + l.qty + (l.restock ? '' : ' (' + t('damaged') + ')')).join(', ')} · ${esc(retDestText(r))}</span><span class="num">−${money(r.amt)}</span></div>`).join('')}
     <div style="display:flex;justify-content:center">${paperHTML(b, true)}</div>
     ${!b.voided && can('bills.void') && vb ? `<p class="help">${ic('info', 14)} ${vb}</p>` : ''}</div>`;
   const foot = `<button class="btn" data-act="printBill" data-id="${b.id}" data-dup="1">${ic('printer', 16)} ${t('Print')}</button>
@@ -6817,7 +6828,7 @@ Object.assign(A, {
       reverseAll('bill', b.id, ts, `${t('Void')} ${b.no} · ${t(L.reason)}`);
       /* R1 H1: money already given back on this bill is not paid twice: its refund journals are reversed too,
          so the void only gives back what is left. */
-      state.refunds.filter(r => r.billId === b.id && !r.voided).forEach(r => { reverseAll('refund', r.id, ts, `${t('Void')} ${b.no} · ${t('refund already given')}`); r.voided = { at: ts, by: me().name }; });
+      state.refunds.filter(r => r.billId === b.id && !r.voided).forEach(r => { reverseAll('refund', r.id, ts, `${t('Void')} ${b.no} · ${t('refund already given')}`); r.voided = { at: ts, by: me().name }; const ra = r.advId && cadvBy(r.advId); if (ra) ra.voided = { at: ts, by: me().name, reason: t('Bill voided') }; });
       bItems(b).forEach(it => { addMove(it.prodId, it.qty, 'Void', ts, { type: 'void', id: b.id }, it.costTotal, b.no); stockSettle(it.prodId, ts, { type: 'void', id: b.id }); });
       return true;
     });
@@ -7031,7 +7042,7 @@ window.__checks = function () {
   /* I12 (R1): card clearing = card money in − card money out − settled to the bank, from the records */
   const cardIn = sum(S.bills.filter(b => !b.voided), b => sum(b.payments.filter(p => p.mode === 'card'), p => p.amt)) + sum(S.dueCols.filter(d => d.mode === 'card'), d => d.amt)
     + sum(S.custAdvances.filter(a => a.mode === 'card' && a.src !== 'receipt' && a.src !== 'return'), a => a.amt) + sum(S.journals.filter(j => j.src === 'hist' || j.src === 'opening').flatMap(j => j.lines).filter(l => l.acc === '1011'), l => l.dr - l.cr);
-  const cardOut = sum(S.refunds.filter(r => r.mode === 'card' && !r.voided), r => r.amt) + sum(S.returns.filter(r => r.dest === 'card'), r => r.amt) + sum(S.custAdvances.flatMap(a => a.refunds || []).filter(r => r.mode === 'card'), r => r.amt) + sum(S.transfers.filter(x => x.from === '1011'), x => x.amt) - sum(S.transfers.filter(x => x.to === '1011'), x => x.amt);
+  const cardOut = sum(S.refunds.filter(r => r.mode === 'card' && !r.voided), r => r.amt) + sum(S.returns.flatMap(retSplit).filter(x => x.dest === 'card'), x => x.amt) + sum(S.custAdvances.flatMap(a => a.refunds || []).filter(r => r.mode === 'card'), r => r.amt) + sum(S.transfers.filter(x => x.from === '1011'), x => x.amt) - sum(S.transfers.filter(x => x.to === '1011'), x => x.amt);
   ok('I12', rawBal('1011') >= 0 && rawBal('1011') === cardIn - cardOut, `1011 ${rawBal('1011')} records ${cardIn - cardOut}`);
   const fin = sum(S.slips.filter(s => s.status === 'final'), s => s.calc.net); ok('I13', bal('2300') === fin, `2300 ${bal('2300')} finalised unpaid ${fin}`);
   /* I14 (R1): every reversal mirrors its original line by line; voided bills have no live journal */
@@ -8945,6 +8956,246 @@ Object.entries({"New bill": "പുതിയ ബിൽ", "items": "ഇനങ്�
 Object.entries({"Bill": "ബിൽ", "Expense": "ചെലവ്", "Paid to supplier": "സപ്ലയർക്ക് നൽകി", "Deposit cash to bank": "പണം ബാങ്കിൽ ഇടുക", "days": "ദിവസം", "pcs": "എണ്ണം", "bottle": "കുപ്പി", "Supplier payments": "സപ്ലയർ പേയ്മെന്റുകൾ", "Supplier credits (purchase returns)": "സപ്ലയർ ക്രെഡിറ്റുകൾ (തിരിച്ചയച്ചവ)", "Supplier credits": "സപ്ലയർ ക്രെഡിറ്റുകൾ", "Car, bike and shop sales": "കാർ, ബൈക്ക്, ഷോപ്പ് വിൽപ്പന", "Did you make money: sales minus costs": "ലാഭമുണ്ടോ: വിൽപ്പന കുറവ് ചെലവ്", "Where cash and bank money came from and went": "പണവും ബാങ്ക് തുകയും എവിടെ നിന്ന് വന്നു, എവിടേക്ക് പോയി", "Who owes you, and for how long (Receivables)": "ആര് എത്ര കാലമായി തരാനുണ്ട് (Receivables)", "What you owe each supplier, and since when (Payables)": "ഓരോ സപ്ലയർക്കും എത്ര, എന്നുമുതൽ കൊടുക്കാനുണ്ട് (Payables)", "Spending by category and by how it was paid": "തരം തിരിച്ചും അടച്ച രീതി അനുസരിച്ചും ചെലവ്", "Tax collected and paid, for your CA": "പിരിച്ചതും അടച്ചതുമായ നികുതി, നിങ്ങളുടെ CA-യ്ക്ക്", "Every account balance (Trial balance)": "എല്ലാ അക്കൗണ്ട് ബാക്കിയും (Trial balance)", "Everything you own and owe (Balance sheet)": "നിങ്ങളുടെ ആസ്തിയും ബാധ്യതയും (Balance sheet)", "For shop supplies": "ഷോപ്പ് സാധനങ്ങൾക്ക്"}).forEach(([k, v]) => { if (!ML[k]) ML[k] = v; });
 Object.entries({"Supplier's bill no. (optional)": "സപ്ലയറുടെ ബിൽ നമ്പർ (ആവശ്യമെങ്കിൽ)", "Bill date": "ബിൽ തീയതി", "Due on {d}": "{d}-ന് അടയ്ക്കണം", "Match to stock already counted": "ഇതിനകം എണ്ണിയ സ്റ്റോക്കുമായി ചേർക്കുക", "Supplier delivery": "സപ്ലയർ ഡെലിവറി"}).forEach(([k, v]) => { if (!ML[k]) ML[k] = v; });
 /* R2-END */
+/* R3-BEGIN (small fixes) */
+/* ---------- R3 item 2: money back on a split bill follows how the bill was paid ---------- */
+const m2s = v => v % 100 ? (v / 100).toFixed(2) : String(v / 100);
+const retSplit = rt => rt.split && rt.split.length ? rt.split : [{ dest: rt.dest, amt: rt.amt }];
+const destLbl = d => d === 'owes' ? t(RET_DEST.owes) : d === 'credit' ? t('Back to advance') : modeLbl(d);
+const retDestText = rt => { const adv = ((billBy(rt.billId) || {}).advAlloc || []).length; return retSplit(rt).map(x => (x.dest === 'credit' && adv ? t('Back to advance') : t(RET_DEST[x.dest] || modeLbl(x.dest))) + (rt.split ? ' ' + money(x.amt) : '')).join(' + '); };
+const retBtnShow = b => !!b && !b.voided && bItems(b).some((it, i) => it.qty - retQty(b, i) > 0) && (can('bills.return') || can('bills.create'));
+/** What can still go back per mode: paid in that mode (advance → 'credit' = back to the advance), less what already went back that way. */
+function paidByMode(b) {
+  const m = {}, key = k => k === 'advance' ? 'credit' : k, add = (k, v) => { if (v) m[key(k)] = (m[key(k)] || 0) + v; };
+  (b.payments || []).forEach(p => { if (p.mode !== 'credit') add(p.mode, p.amt); });
+  state.dueCols.filter(d => d.mode !== 'adjust' && d.mode !== 'writeoff').forEach(d => (d.alloc || []).filter(a => a.key === b.id).forEach(a => add(d.mode, a.amt)));
+  state.refunds.filter(r => r.billId === b.id && r.kind !== 'adjust' && !r.voided).forEach(r => add(r.mode, -r.amt));
+  retOf(b).forEach(rt => retSplit(rt).filter(x => x.dest !== 'owes').forEach(x => add(x.dest, -x.amt)));
+  Object.keys(m).forEach(k => { if (m[k] <= 0) delete m[k]; });
+  return m;
+}
+/** Pre-fill: in proportion to what was paid per mode, capped per mode at what is left in that mode. */
+function splitPrefill(b, amt, withOwes) {
+  const av = paidByMode(b); if (withOwes && billUnpaid(b) > 0) av.owes = billUnpaid(b);
+  const ks = Object.keys(av).sort((x, y) => av[y] - av[x]), parts = {};
+  if (!ks.length) return { av, ks, parts: { cash: amt } };
+  const tot = sum(ks, k => av[k]), step = curInfo().round || 1; let left = amt;
+  ks.forEach(k => { const v = Math.min(av[k], left, Math.floor(amt * av[k] / tot / step) * step); parts[k] = v; left -= v; });
+  ks.forEach(k => { const x = Math.min(av[k] - parts[k], left); parts[k] += x; left -= x; });
+  if (left > 0) parts[ks[0]] += left;
+  return { av, ks, parts };
+}
+/** Split state of a refund/return dialog. multi = the bill was paid by more than one mode (and the cashier did not pick one mode). */
+function splitState(L, b, amt, withOwes) {
+  const P = splitPrefill(b, amt, withOwes), multi = P.ks.length > 1 && !L.oneMode;
+  L._pre = P.parts;
+  const parts = {}; P.ks.forEach(k => { parts[k] = L.split ? toMinor(L.split[k] || '') : (P.parts[k] || 0); });
+  const tot = sum(P.ks, k => parts[k]), owes = parts.owes || 0, room = billRoom(b);
+  let err = '';
+  if (multi && amt > 0) {
+    if (tot !== amt) err = t('Split adds up to {a}. It must be {b}.', { a: money(tot), b: money(amt) });
+    else if (owes > billUnpaid(b)) err = t('Only {a} is still owed on this bill', { a: money(billUnpaid(b)) });
+    else if (tot - owes > room) err = t('Only {a} can still be given back on this bill', { a: money(room) });
+  }
+  const over = P.ks.filter(k => parts[k] > P.av[k]);
+  return { multi, av: P.av, ks: P.ks, parts, tot, err, over, ok: !multi || (amt > 0 && !err), list: P.ks.map(k => ({ dest: k, amt: parts[k] })).filter(x => x.amt > 0) };
+}
+function splitBox(L, b, amt, S) {
+  return `<div class="field"><span class="lbl">${t('Refund to')} · <span class="muted" style="font-weight:400">${t('same modes as paid')}</span></span>
+    <div class="stack" style="gap:6px">${S.ks.map(k => `<div class="row" style="gap:10px;align-items:center;flex-wrap:nowrap"><label class="grow small" for="sp_${k}"><b>${esc(destLbl(k))}</b><span class="tiny muted" style="display:block">${k === 'owes' ? t('Still owed') : k === 'credit' ? t('Paid from advance') : t('Paid')} ${money(S.av[k])}</span></label>
+      <div class="money-in" style="width:150px;min-height:44px;flex:none"><span class="sym">${esc(curSym())}</span><input id="sp_${k}" inputmode="decimal" data-in="splitAmt" data-k="${k}" value="${esc(L.split ? (L.split[k] || '') : m2s(S.parts[k] || 0))}"></div></div>`).join('')}</div>
+    <div class="row small mt-s" style="gap:12px"><span class="${S.err ? 'err-text' : 'muted'}" ${S.err ? 'style="color:var(--danger,#c0392b)"' : ''}>${t('Split total')} <b class="num">${money(S.tot)}</b> / ${money(amt)}</span><span class="grow"></span>${L.split ? `<button class="link" data-act="splitReset">${t('Reset split')}</button>` : ''}<button class="link" data-act="splitOne">${t('Use one mode')}</button></div>
+    ${S.err && amt > 0 ? `<p class="help" style="color:var(--danger,#c0392b)">${ic('alert', 14)} ${esc(S.err)}</p>` : ''}
+    ${S.over.length ? `<p class="help">${ic('info', 14)} ${S.over.map(k => t('More than was paid by {m} ({a}).', { m: destLbl(k), a: money(S.av[k]) })).join(' ')}</p>` : ''}</div>`;
+}
+const paidLine = b => `<div class="tiny muted">${t('Paid by')}: ${esc((b.payments || []).filter(p => p.mode !== 'credit').map(p => `${t(modeLbl(p.mode))} ${money(p.amt)}`).join(' + ') || '—')}${billUnpaid(b) > 0 ? ` · ${t('Unpaid')} ${money(billUnpaid(b))}` : ''}${billMoneyOut(b) > 0 ? ` · ${t('Already given back')} ${money(billMoneyOut(b))}` : ''}</div>`;
+I.splitAmt = (v, d) => { const L = topLayer(); if (!L.split) { L.split = {}; Object.keys(L._pre || {}).forEach(k => { L.split[k] = m2s(L._pre[k] || 0); }); } L.split[d.k] = v; L.err = null; };
+/* Single-mode bills keep that mode; advance goes back to the advance. */
+function refDefaultMode(b) {
+  const ks = Object.keys(paidByMode(b)), c = cust(b.custId);
+  if (ks.length === 1) { if (ks[0] === 'credit') return c && c.name ? 'credit' : 'cash'; return modeBy(ks[0]) && modeBy(ks[0]).on ? ks[0] : 'cash'; }
+  return 'cash';
+}
+const _retDefault0 = retDefaultDest;
+retDefaultDest = function (b) { const ks = Object.keys(paidByMode(b)); if (ks.length === 1 && ks[0] === 'credit') { const c = cust(b.custId); return c && c.name ? 'credit' : 'cash'; } return _retDefault0(b); };
+
+LAYER.ret = function (L) {
+  const C = retCalc(L), b = C.b, c = cust(b.custId), inWin = retWindow(b), admin = hasRole(me(), 'admin'), unpaid = billUnpaid(b);
+  const dests = activeModes().map(m => [m.id, t(m.name)]).concat(unpaid > 0 ? [['owes', RET_DEST.owes]] : []).concat(c && c.name ? [['credit', RET_DEST.credit]] : []);
+  const blocked = !inWin && !admin, S = splitState(L, b, C.amt, true);
+  const body = `<div class="stack"><div class="card small" style="padding:10px"><b>${esc(b.no)}</b> · ${fmtDay(b.at)} · ${esc(custLabel(c))}${paidLine(b)}</div>
+    ${!inWin ? `<div class="note ${admin ? 'note-warn' : 'note-err'}">${ic('alert', 16)} ${state.settings.shop.returnDays ? t('Outside the {n}-day return window.', { n: state.settings.shop.returnDays }) : t('Returns are off.')} ${admin ? t('Admin can still take it, with a reason.') : t('Only the Admin can take this return.')}</div>` : ''}
+    ${TBL(['Product', ['Sold', 'num'], ['Return', 'num'], 'Back to stock?'], C.rows.map(r => `<tr><td>${esc(prod(r.it.prodId).name)}<div class="tiny muted">${money(r.it.price)} ${t('each')}${r.it.disc ? ' · ' + t('discount share') + ' ' + money(r.it.disc) : ''}</div></td><td class="num">${r.it.qty}${r.max < r.it.qty ? ` <span class="tiny muted">(${r.it.qty - r.max} ${t('returned')})</span>` : ''}</td>
+      <td class="num"><span class="qty" role="group" aria-label="${t('Quantity')}"><button data-act="retQ" data-i="${r.i}" data-d="-1" ${r.q ? '' : 'disabled'} aria-label="${t('One less')}">−</button><b class="num">${r.q}</b><button data-act="retQ" data-i="${r.i}" data-d="1" ${r.q < r.max ? '' : 'disabled'} aria-label="${t('One more')}">+</button></span></td>
+      <td><label class="switch" style="min-height:0;padding:0;border:0"><span class="sr">${t('Back to stock?')}</span><input type="checkbox" role="switch" data-act="retStock" data-i="${r.i}" ${L.rs[r.i] !== false ? 'checked' : ''}></label><span class="tiny muted"> ${L.rs[r.i] !== false ? t('Restock') : t('Damaged')}</span></td></tr>`).join(''))}
+    <div class="field"><span class="lbl">${t('Reason')} *</span>${chipsFor('reason', ['Damaged', 'Wrong item', 'Not needed', 'Other'], L.reason)}</div>
+    ${S.multi ? splitBox(L, b, C.amt, S) : `<div class="field"><span class="lbl">${t('Refund to')}</span>${segOf('lyrSet" data-k="dest', dests, L.dest)}${S.ks.length > 1 ? `<button class="link small mt-s" data-act="splitOn">${t('Split like the bill')}</button>` : ''}</div>`}
+    <div class="kv total"><span>${t('Refund')}</span><b class="num">${money2(C.amt)}</b></div>
+    ${!can(RET_PERM) ? `<p class="small muted">${ic('lock', 14)} ${t('Needs approval')}: ${esc(admins().map(a => a.name).join(', '))}</p>` : ''}${errNote(L)}</div>`;
+  return dlg(t('Return items'), body, `${cancelBtn()}<button class="btn btn-pri" data-act="retSave" ${C.amt > 0 && L.reason && !blocked && S.ok ? '' : 'disabled'}>${ic(can(RET_PERM) ? 'check' : 'lock', 16)} ${t('Save return')}</button>`, 'mid', 'undo');
+};
+LAYER.refund = function (L) {
+  const b = billBy(L.billId), c = cust(b.custId), unpaid = billUnpaid(b), paid = billRoom(b);
+  const max = L.kind === 'adjust' ? unpaid : paid, amt = toMinor(L.amt);
+  const S = L.kind === 'money' ? splitState(L, b, Math.min(amt, max), false) : { multi: false, ok: true, ks: [] };
+  const ok = amt > 0 && amt <= max && L.reason && S.ok;
+  const modes = activeModes().map(m => [m.id, t(m.name)]).concat(c && c.name && b.custId ? [['credit', t('Back to advance')]] : []);
+  return dlg(t('Give money back'), `<div class="stack"><div class="card small" style="padding:10px"><b>${esc(b.no)}</b> · ${esc(bPlate(b))} · ${t('Total')} ${money(b.total)}${paidLine(b)}</div>
+      <div class="seg full"><button data-act="lyrSet" data-k="kind" data-v="money" aria-pressed="${L.kind === 'money'}">${t('Give money back')}</button><button data-act="lyrSet" data-k="kind" data-v="adjust" aria-pressed="${L.kind === 'adjust'}" ${unpaid > 0 ? '' : 'disabled'}>${t('Reduce what they owe')}</button></div>
+      ${amtField('rfAmt', 'Amount', L.amt)}<span class="help">${t('Up to')} ${money(Math.max(0, max))}</span>
+      ${L.kind === 'money' ? (S.multi ? splitBox(L, b, amt, S) : `<div class="field"><span class="lbl">${t('Mode')}</span><div class="chips">${modes.map(([id, nm]) => `<button class="chip" data-act="lyrSet" data-k="mode" data-v="${id}" aria-pressed="${L.mode === id}">${esc(nm)}</button>`).join('')}</div>${S.ks.length > 1 ? `<button class="link small mt-s" data-act="splitOn">${t('Split like the bill')}</button>` : ''}</div>`) : ''}
+      <div class="field"><span class="lbl">${t('Reason')} *</span>${chipsFor('reason', ['Complaint', 'Service not done', 'Charged too much', 'Other'], L.reason)}</div>
+      ${bItems(b).length ? `<p class="help">${ic('tag', 14)} ${t('For products, use Return items so stock comes back.')}</p>` : ''}
+      <p class="help">${L.kind === 'adjust' ? t('No cash moves. The dues go down.') : S.multi ? t("Cash refunds come off today's expected cash.") + ' ' + t('Send the UPI/card money back yourself.') : L.mode === 'cash' ? t("Cash refunds come off today's expected cash.") : L.mode === 'credit' ? t('It goes back to the customer advance.') : t('Send the UPI/card money back yourself.')} ${t('Loyalty does not change.')}</p></div>`,
+    `<button class="btn" data-act="closeTop">${t('Cancel')}</button><button class="btn btn-pri" data-act="doRefund" ${ok ? '' : 'disabled'}>${ic('check', 18)} ${t('Save')}</button>`, 'sm', 'undo');
+};
+const _doRefund0 = A.doRefund;
+Object.assign(A, {
+  splitReset() { const L = topLayer(); L.split = null; L.err = null; render(); },
+  splitOne() { const L = topLayer(); L.oneMode = true; L.split = null; render(); },
+  splitOn() { const L = topLayer(); L.oneMode = false; L.split = null; render(); },
+  refund(d) { const b = billBy(d.id); openLayer({ type: 'refund', billId: d.id, kind: 'money', amt: '', mode: refDefaultMode(b), reason: '' }, 'rfAmt'); },
+  doRefund() {
+    const L = topLayer(), b = billBy(L.billId), amt = toMinor(L.amt);
+    if (L.kind === 'adjust') return _doRefund0.call(this);
+    if (!amt) return;
+    if (b.voided) { toast(t('This bill is void'), 'err'); return; }
+    if (amt > billRoom(b)) { toast(t('Only {a} can still be given back on this bill', { a: money(billRoom(b)) }), 'err'); return; }
+    const S = splitState(L, b, amt, false);
+    if (!S.ok) { toast(S.err, 'err'); return; }
+    const parts = S.multi ? S.list : [{ dest: L.mode, amt }];
+    if (parts.some(x => x.dest === 'credit') && !(cust(b.custId) || {}).name) { toast(t('Pick a customer first'), 'err'); return; }
+    const ts = now(), grp = parts.length > 1 ? nid('rg') : null;
+    const recs = parts.map(x => ({ id: nid('r'), billId: b.id, amt: x.amt, kind: 'money', mode: x.dest, reason: L.reason, at: ts, by: me().name, afterClose: isAfterClose(ts), grp }));
+    const done = guard(() => { recs.forEach(r => { postRefund(r); if (r.mode === 'credit') r.advId = recordCustAdv({ custId: b.custId, amt: r.amt, mode: 'credit', at: ts, by: r.by, note: t('Refund to advance') + ' · ' + b.no, src: 'refund', noPost: true }).id; state.refunds.push(r); }); return true; });
+    if (done === false) return;
+    const txt = recs.map(r => `${destLbl(r.mode)} ${money(r.amt)}`).join(' + ');
+    audit2('Money given back', 'Bill', b.no, amt, `${L.reason} · ${txt}`);
+    closeTop(); toast(`${t('Give money back')}: ${txt}`, 'ok');
+  },
+  retSave() {
+    const L = topLayer(), C = retCalc(L), b = C.b, inWin = retWindow(b);
+    if (!C.amt) return setErr(t('Pick what comes back'));
+    if (!L.reason) return setErr(t('Pick a reason'));
+    if (!inWin && !hasRole(me(), 'admin')) return setErr(t('Only the Admin can take this return.'));
+    const S = splitState(L, b, C.amt, true);
+    if (!S.ok) return setErr(S.err);
+    const split = S.multi ? S.list : [{ dest: L.dest, amt: C.amt }];
+    const owes = sum(split.filter(x => x.dest === 'owes'), x => x.amt);
+    if (owes > billUnpaid(b)) return setErr(t('More than what they owe on this bill') + ' (' + money(billUnpaid(b)) + ')');
+    const lines = C.rows.filter(r => r.q > 0).map(r => ({ i: r.i, qty: r.q, restock: L.rs[r.i] !== false }));
+    withApproval(RET_PERM, t('Return items'), `${b.no} · ${money(C.amt)}`, by => {
+      const rt = guard(() => recordReturn({ billId: b.id, lines, dest: split[0].dest, split, reason: L.reason + (inWin ? '' : ' · ' + t('outside return window')), approvedBy: by }));
+      if (!rt) return render();
+      audit2('Return', 'Return', rt.no, rt.amt, `${b.no} · ${retDestText(rt)}${by !== me().name ? ' · ' + t('approved by') + ' ' + by : ''}`);
+      dropLayer('ret'); render(); toast(`${t('Return saved')} · ${rt.no} · ${money(rt.amt)} · ${retDestText(rt)}`, 'ok');
+    });
+  }
+});
+
+/* ---------- R3 item 4: journal narrations are templates (EN + DRAFT Malayalam) ----------
+   [[phrase]] = fixed words; {} = data kept as typed (numbers, names); {t} = a word from the dictionary;
+   {n} = a seeded demo description. ML uses {1}, {2}… in its own word order. User-typed notes stay as typed. */
+const NARR_T = [
+  ['bill', '[[Bill]] {} – {t}', 'ബിൽ {1} – {2}'],
+  ['refund', '[[Refund]] {}', 'റീഫണ്ട് {1}'],
+  ['return', '[[Return]] {} · {}', 'റിട്ടേൺ {1} · {2}'],
+  ['cadv', '[[Customer advance]] {} – {}', 'ഉപഭോക്തൃ അഡ്വാൻസ് {1} – {2}'],
+  ['cadvref', '[[Advance refund]] {}', 'അഡ്വാൻസ് തിരികെ നൽകി {1}'],
+  ['receipt', '[[Payment received]] {} – {}', 'പേയ്‌മെന്റ് ലഭിച്ചു {1} – {2}'],
+  ['expense', '[[Expense]] · {t} · {n}', 'ചെലവ് · {1} · {2}'],
+  ['expense', '[[Expense]] · {t}', 'ചെലവ് · {1}'],
+  ['taken', '[[Cash taken out]] · {n}', 'പുറത്തെടുത്ത ക്യാഷ് · {1}'],
+  ['taken', '[[Cash taken out]]', 'പുറത്തെടുത്ത ക്യാഷ്'],
+  ['transfer', '{t}: {t} → {t}', '{1}: {2} → {3}'],
+  ['vbill', '[[Supplier bill]] {} – {} #{}', 'സപ്ലയർ ബിൽ {1} – {2} #{3}'],
+  ['vbill', '[[Supplier bill]] {} – {}', 'സപ്ലയർ ബിൽ {1} – {2}'],
+  ['vbill', '[[Supplier advance applied]] · {}', 'സപ്ലയർ അഡ്വാൻസ് ഉപയോഗിച്ചു · {1}'],
+  ['vpay', '[[Paid to supplier]] {} – {}', 'സപ്ലയർക്ക് അടച്ചു {1} – {2}'],
+  ['vpay', '[[Supplier advance]] {} – {}', 'സപ്ലയർ അഡ്വാൻസ് {1} – {2}'],
+  ['vcredit', '[[Supplier credit]] {} – {}', 'സപ്ലയർ ക്രെഡിറ്റ് {1} – {2}'],
+  ['vrefund', '[[Refund received]] {} – {}', 'റീഫണ്ട് ലഭിച്ചു {1} – {2}'],
+  ['writeoff', '[[Written off]] {} – {} · {t}', 'എഴുതിത്തള്ളി {1} – {2} · {3}'],
+  ['sadv', '[[Staff advance]] – {}', 'സ്റ്റാഫ് അഡ്വാൻസ് – {1}'],
+  ['salary', '[[Salary]] [[for]] {} – {}', '{1} ശമ്പളം – {2}'],
+  ['salarypay', '[[Salary paid]] {} – {}', 'ശമ്പളം നൽകി {1} – {2}'],
+  ['close', '[[Day-end]] {} · {t}', 'ദിവസാവസാനം {1} · {2}'],
+  ['close', '[[Handed over at close]] {} → {t}', 'ക്ലോസിൽ കൈമാറിയത് {1} → {2}'],
+  ['match', '[[Matched to stock already counted]] · {} × {} · {}', 'നേരത്തെ എണ്ണിയ സ്റ്റോക്കുമായി ഒത്തുനോക്കി · {1} × {2} · {3}'],
+  ['custopen', '[[Opening due]] – {}', 'തുടക്ക ബാക്കി – {1}'],
+  ['prodopen', '[[Opening stock]] · {}', 'തുടക്ക സ്റ്റോക്ക് · {1}'],
+  ['opening', '[[Opening balances on go-live]]', 'തുടങ്ങിയ ദിവസത്തെ ബാക്കികൾ'],
+  ['hist', '[[Day sales summary]] {} ({} [[bills]])', 'ദിവസ വിൽപ്പന സംഗ്രഹം {1} ({2} ബില്ലുകൾ)'],
+  ['adjust', '[[Stock adjustment]] · {t} · {}', 'സ്റ്റോക്ക് ക്രമീകരണം · {1} · {2}'],
+  ['reval', '[[Stock revaluation]] · {}', 'സ്റ്റോക്ക് പുനർമൂല്യനിർണയം · {1}'],
+  ['*', '[[Reversal of]] {}', 'തിരുത്തൽ: {1}'],
+  ['*', '[[Void]] {} · {t}', 'റദ്ദാക്കി {1} · {2}'],
+  ['*', '[[Undo payment]] {}', 'പേയ്‌മെന്റ് പഴയപടിയാക്കി {1}'],
+  ['*', '[[Deleted]] · {}', 'നീക്കി · {1}'],
+  ['*', '[[Advance deleted]]', 'അഡ്വാൻസ് നീക്കി'],
+  ['*', '[[Opening balances changed]]', 'തുടക്ക ബാക്കികൾ മാറ്റി']
+];
+/* DRAFT Malayalam for the seeded demo descriptions (what a real user types stays as typed) */
+const SEED_NOTE_ML = { 'Shop rent': 'കട വാടക', 'Shampoo can': 'ഷാംപൂ കാൻ', 'KSEB bill': 'KSEB ബിൽ', 'Water authority': 'വാട്ടർ അതോറിറ്റി', 'Foam shampoo 5 L': 'ഫോം ഷാംപൂ 5 L', 'For shop supplies': 'കടയിലെ സാധനങ്ങൾക്ക്' };
+const enOf = p => (typeof R2_EN !== 'undefined' && R2_EN[p]) || p;
+const mlOf = p => ML[enOf(p)] || ML[p] || enOf(p);
+let _mlRev = null;
+const mlToEn = v => { if (!_mlRev) { _mlRev = {}; Object.keys(ML).forEach(k => { if (!_mlRev[ML[k]]) _mlRev[ML[k]] = k; }); Object.keys(SEED_NOTE_ML).forEach(k => { _mlRev[SEED_NOTE_ML[k]] = k; }); } return _mlRev[v] || v; };
+const reEsc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const _narrRe = new Map();
+function narrForms(i) {
+  if (_narrRe.has(i)) return _narrRe.get(i);
+  const [, en, ml] = NARR_T[i], types = (en.match(/\{[tn]?\}/g) || []).map(x => x.slice(1, -1));
+  const build = (tpl, word) => new RegExp('^' + tpl.split(/(\[\[[^\]]+\]\]|\{[tn]?\}|\{\d\})/).map(x => !x ? '' : x.startsWith('[[') ? reEsc(word(x.slice(2, -2))) : /^\{[tn]?\}$|^\{\d\}$/.test(x) ? '(.*?)' : reEsc(x)).join('') + '$');
+  const f = { types, en: build(en, enOf), tml: build(en, mlOf), ml: build(ml, w => w) };
+  /* the nice ML form numbers its slots; map capture order back to slot numbers */
+  f.mlOrder = (ml.match(/\{\d\}/g) || []).map(x => +x.slice(1, -1) - 1);
+  _narrRe.set(i, f); return f;
+}
+/** Parse a stored narration (EN, or ML typed while the app was in Malayalam) → { i, p } with params in English. */
+function narrParse(src, s) {
+  if (!s) return null;
+  for (let i = 0; i < NARR_T.length; i++) {
+    if (NARR_T[i][0] !== src && NARR_T[i][0] !== '*') continue;
+    const f = narrForms(i);
+    let m = s.match(f.en);
+    if (m) return { i, p: m.slice(1) };
+    m = s.match(f.tml) || null;
+    let p = m ? m.slice(1) : null;
+    if (!p) { const m2 = s.match(f.ml); if (m2) { p = []; f.mlOrder.forEach((slot, k) => { p[slot] = m2[k + 1]; }); } }
+    if (p) return { i, p: p.map((v, k) => f.types[k] ? mlToEn(v) : v) };
+  }
+  return null;
+}
+function narrFill(x, lang) {
+  const [, en, ml] = NARR_T[x.i], f = narrForms(x.i);
+  if (lang === 'ml') return ml.replace(/\{(\d)\}/g, (_, n) => { const k = +n - 1, v = x.p[k] || '', ty = f.types[k]; return ty === 't' ? mlOf(v) : ty === 'n' ? (SEED_NOTE_ML[v] || v) : v; });
+  let k = 0; return en.replace(/\[\[([^\]]+)\]\]|\{[tn]?\}/g, (m0, w) => w ? enOf(w) : (x.p[k++] || ''));
+}
+/** Called by post(): narrations are stored in English, whatever the screen language was. */
+function narrCanon(src, s) { if (!state || state.ui.lang !== 'ml') return s; const x = narrParse(src, s); return x ? narrFill(x, 'en') : s; }
+const _narrCache = new WeakMap();
+function narrOf(j) {
+  if (j.manual) return j.narr;
+  let c = _narrCache.get(j);
+  if (!c || c.s !== j.narr) { c = { s: j.narr, x: narrParse(j.src, j.narr) }; _narrCache.set(j, c); }
+  return c.x ? narrFill(c.x, state.ui.lang) : j.narr;
+}
+/* R3: DRAFT Malayalam (machine-assisted, for native review) */
+const R3_ML = {
+  'Back to advance': 'അഡ്വാൻസിലേക്ക് തിരികെ', 'same modes as paid': 'അടച്ച അതേ രീതികളിൽ', 'Split total': 'വിഭജിച്ച ആകെ', 'Reset split': 'വിഭജനം പുനഃസജ്ജമാക്കുക',
+  'Use one mode': 'ഒരു രീതി മാത്രം', 'Split like the bill': 'ബിൽ പോലെ വിഭജിക്കുക', 'Split adds up to {a}. It must be {b}.': 'വിഭജനത്തിന്റെ ആകെ {a}. അത് {b} ആയിരിക്കണം.',
+  'More than was paid by {m} ({a}).': '{m} വഴി അടച്ചതിനേക്കാൾ ({a}) കൂടുതൽ.', 'Still owed': 'ഇനിയും നൽകാനുള്ളത്', 'Paid from advance': 'അഡ്വാൻസിൽ നിന്ന് അടച്ചത്', 'Paid': 'അടച്ചത്',
+  'Already given back': 'ഇതിനകം തിരികെ നൽകിയത്', 'Refund to advance': 'അഡ്വാൻസിലേക്ക് റീഫണ്ട്', 'It goes back to the customer advance.': 'ഇത് ഉപഭോക്താവിന്റെ അഡ്വാൻസിലേക്ക് തിരികെ പോകും.',
+  'Money given back to the advance was already used. It cannot be voided.': 'അഡ്വാൻസിലേക്ക് തിരികെ നൽകിയ പണം ഇതിനകം ഉപയോഗിച്ചു. ഇത് റദ്ദാക്കാനാവില്ല.', 'Bill voided': 'ബിൽ റദ്ദാക്കി', "Cash refunds come off today's expected cash.": 'ക്യാഷ് റീഫണ്ടുകൾ ഇന്നത്തെ പ്രതീക്ഷിക്കുന്ന ക്യാഷിൽ നിന്ന് കുറയും.', 'Pick a customer first': 'ആദ്യം ഒരു ഉപഭോക്താവിനെ തിരഞ്ഞെടുക്കുക',
+  /* account names */
+  'Card machine clearing': 'കാർഡ് മെഷീൻ ക്ലിയറിങ്', 'Main bank': 'പ്രധാന ബാങ്ക്', 'Accounts receivable': 'കിട്ടാനുള്ള തുക', 'Inventory – accessories': 'സ്റ്റോക്ക് – ആക്സസറികൾ',
+  'Equipment & tools': 'ഉപകരണങ്ങൾ', 'Accounts payable': 'നൽകാനുള്ള തുക', 'Salaries payable': 'നൽകാനുള്ള ശമ്പളം', "Owner's capital": 'ഉടമയുടെ മൂലധനം', "Owner's drawings": 'ഉടമ എടുത്ത തുക',
+  'Car wash income': 'കാർ വാഷ് വരുമാനം', 'Bike wash income': 'ബൈക്ക് വാഷ് വരുമാനം', 'Accessories sales': 'ആക്സസറി വിൽപ്പന', 'Discounts given': 'നൽകിയ ഡിസ്കൗണ്ട്', 'Sales returns & refunds': 'വിൽപ്പന റിട്ടേണുകളും റീഫണ്ടുകളും',
+  'Other income': 'മറ്റ് വരുമാനം', 'Stock write-off': 'സ്റ്റോക്ക് എഴുതിത്തള്ളൽ', 'Salaries & wages': 'ശമ്പളവും കൂലിയും', 'Rent': 'വാടക', 'Tea & food': 'ചായയും ഭക്ഷണവും', 'Fuel': 'ഇന്ധനം',
+  'Repairs & maintenance': 'അറ്റകുറ്റപ്പണി', 'Bank & card charges': 'ബാങ്ക് & കാർഡ് ചാർജുകൾ', 'Staff allowance': 'സ്റ്റാഫ് അലവൻസ്', 'Miscellaneous': 'പലവക', 'Round-off': 'റൗണ്ട്-ഓഫ്'
+};
+Object.keys(R3_ML).forEach(k => { if (!ML[k]) ML[k] = R3_ML[k]; });
+/* R3-END */
 
 /* ---------- Boot ---------- */
 /* ---------- R1 perm M3: audit rows for role, limit, flag, archive and attendance edits ---------- */
