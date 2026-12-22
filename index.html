@@ -9002,13 +9002,13 @@ function splitState(L, b, amt, withOwes) {
 function splitBox(L, b, amt, S) {
   return `<div class="field"><span class="lbl">${t('Refund to')} · <span class="muted" style="font-weight:400">${t('same modes as paid')}</span></span>
     <div class="stack" style="gap:6px">${S.ks.map(k => `<div class="row" style="gap:10px;align-items:center;flex-wrap:nowrap"><label class="grow small" for="sp_${k}"><b>${esc(destLbl(k))}</b><span class="tiny muted" style="display:block">${k === 'owes' ? t('Still owed') : k === 'credit' ? t('Paid from advance') : t('Paid')} ${money(S.av[k])}</span></label>
-      <div class="money-in" style="width:150px;min-height:44px;flex:none"><span class="sym">${esc(curSym())}</span><input id="sp_${k}" inputmode="decimal" data-in="splitAmt" data-k="${k}" value="${esc(L.split ? (L.split[k] || '') : m2s(S.parts[k] || 0))}"></div></div>`).join('')}</div>
+      <div class="money-in" style="width:150px;min-height:44px;flex:none"><span class="sym">${esc(curSym())}</span><input id="sp_${k}" inputmode="decimal" data-in="refSplitAmt" data-k="${k}" value="${esc(L.split ? (L.split[k] || '') : m2s(S.parts[k] || 0))}"></div></div>`).join('')}</div>
     <div class="row small mt-s" style="gap:12px"><span class="${S.err ? 'err-text' : 'muted'}" ${S.err ? 'style="color:var(--danger,#c0392b)"' : ''}>${t('Split total')} <b class="num">${money(S.tot)}</b> / ${money(amt)}</span><span class="grow"></span>${L.split ? `<button class="link" data-act="splitReset">${t('Reset split')}</button>` : ''}<button class="link" data-act="splitOne">${t('Use one mode')}</button></div>
     ${S.err && amt > 0 ? `<p class="help" style="color:var(--danger,#c0392b)">${ic('alert', 14)} ${esc(S.err)}</p>` : ''}
     ${S.over.length ? `<p class="help">${ic('info', 14)} ${S.over.map(k => t('More than was paid by {m} ({a}).', { m: destLbl(k), a: money(S.av[k]) })).join(' ')}</p>` : ''}</div>`;
 }
 const paidLine = b => `<div class="tiny muted">${t('Paid by')}: ${esc((b.payments || []).filter(p => p.mode !== 'credit').map(p => `${t(modeLbl(p.mode))} ${money(p.amt)}`).join(' + ') || '—')}${billUnpaid(b) > 0 ? ` · ${t('Unpaid')} ${money(billUnpaid(b))}` : ''}${billMoneyOut(b) > 0 ? ` · ${t('Already given back')} ${money(billMoneyOut(b))}` : ''}</div>`;
-I.splitAmt = (v, d) => { const L = topLayer(); if (!L.split) { L.split = {}; Object.keys(L._pre || {}).forEach(k => { L.split[k] = m2s(L._pre[k] || 0); }); } L.split[d.k] = v; L.err = null; };
+I.refSplitAmt = (v, d) => { const L = topLayer(); if (!L.split) { L.split = {}; Object.keys(L._pre || {}).forEach(k => { L.split[k] = m2s(L._pre[k] || 0); }); } L.split[d.k] = v; L.err = null; };
 /* Single-mode bills keep that mode; advance goes back to the advance. */
 function refDefaultMode(b) {
   const ks = Object.keys(paidByMode(b)), c = cust(b.custId);
